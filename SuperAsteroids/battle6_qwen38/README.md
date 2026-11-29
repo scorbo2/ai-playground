@@ -80,8 +80,15 @@ Space lights a rocket. It leaves from your tip carrying your velocity, locks
 onto the **nearest asteroid or UFO** (nearest is wrap-aware: the rock on the
 other side of the seam is the nearest one), and steers into it at *your* ship's
 rotation rate, acceleration, and top speed - the missile has no physics of its
-own to tune, it borrows yours. Whatever it touches dies outright: asteroids do
-**not** split, saucers pop, mines detonate, and the missile dies with them.
+own to tune, it borrows yours. It does not aim at where the target *is*: it
+**leads** the target, steering at a point ahead of it along the target's
+velocity. The lead distance grows in direct proportion to both how far the
+missile is from the target and how fast the target is moving (wrap-aware, so a
+rock about to leave through the left edge can be aimed at on the right side of
+the screen), and it shrinks as the two close - which is what stops a missile
+from simply orbiting a slow target forever. Whatever it touches dies outright:
+asteroids do **not** split, saucers pop, mines detonate, and the missile dies
+with them.
 
 | Level | Rockets per launch | Reload | Own-ship immunity |
 | --- | --- | --- | --- |
@@ -111,8 +118,16 @@ Gotchas worth knowing:
 - **a missile with a dead target re-locks**. If the rock it was chasing
   explodes first, it takes the next nearest hazard the same way (ranked from
   *your* ship, so two rockets can genuinely swap attention); if the field has
-  nothing left to hunt, it keeps burning in a straight line until the level
-  ends - unlimited fuel, unlimited range, no distance budget;
+  nothing left to hunt, it burns straight ahead until its fuel is gone;
+- **missiles run on their own fuel, not yours**. Each rocket launches with
+  half your ship's starting tank (`MISSILE_FUEL_MAX = FUEL_MAX // 2`), burns
+  one unit per thrusting frame, and never draws from - or refuels into -
+  your tank (firing works on an empty ship, and smashing a fuel pod still
+  just detonates both). When a missile's fuel is exhausted it stops thrusting
+  and coasts to a stop under the ship's friction law - but the warhead stays
+  armed: anything that touches the spent missile (a rock, a saucer, a mine,
+  a well's core, even you below level 5) still detonates it the usual way.
+  There is no HUD fuel indicator; a rocket that falls silent is a spent one;
 - **missiles ignore each other** (they pass through), so a salvo does not
   degenerate into a demolition derby of its own making;
 - a missile that clips a powerup icon or fuel pod destroys it (once the icon's
@@ -139,8 +154,9 @@ icon, hold still, fire, and then do not move for a second.
 ## Tests
 
 The homing-missile rules (lock-on and re-lock, the reload cadence per power
-level, wrap-aware targeting, shoot-downs, friendly fire and the level-5
-immunity, scoring, and the shared thruster loop) are covered by a unit suite:
+level, wrap-aware lead targeting, the per-missile fuel limit and coasting,
+shoot-downs, friendly fire and the level-5 immunity, scoring, and the shared
+thruster loop) are covered by a unit suite:
 
 ```bash
 python3 -m unittest discover -s tests -v

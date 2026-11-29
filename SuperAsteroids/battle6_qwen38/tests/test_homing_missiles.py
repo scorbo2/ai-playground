@@ -27,15 +27,20 @@ import pygame  # noqa: E402  (sys.path + SDL env must be set up first)
 import states.game as game_module  # noqa: E402
 from entities.gravity_well import GravityWell  # noqa: E402
 from entities.mine import ShrapnelMine  # noqa: E402
-from entities.missile import HomingMissile, rank_targets_by_distance  # noqa: E402
+from entities.missile import (HomingMissile, lead_point,
+                              rank_targets_by_distance)  # noqa: E402
 from entities.powerup import Powerup  # noqa: E402
 from entities.projectile import CannonProjectile  # noqa: E402
 from game_constants import (  # noqa: E402
     DODGER_BLUE,
     FRIENDLY_FIRE_MESSAGE,
+    FUEL_CONSUMPTION_PER_FRAME,
+    FUEL_MAX,
     LIGHT_GRAY,
     MISSILE_BODY_COLOR,
+    MISSILE_FUEL_MAX,
     MISSILE_LABEL_COLOR,
+    MISSILE_LEAD_FACTOR,
     MISSILE_LENGTH,
     MISSILE_RADIUS,
     MISSILE_SALVO_LATERAL_OFFSET,
@@ -43,6 +48,7 @@ from game_constants import (  # noqa: E402
     MISSILE_SELF_GRACE,
     MISSILE_WIDTH,
     POWERUP_LETTERS,
+    PLAYER_FRICTION,
     PLAYER_MAX_SPEED,
     PLAYER_ROTATION_SPEED,
     PLAYER_SHAPE_HEIGHT,
@@ -394,11 +400,52 @@ class HomingMissileEntityTest(unittest.TestCase):
         # GIVEN a missile that has not been advanced yet
         missile = HomingMissile(x=10.0, y=10.0, vx=0.0, vy=0.0, angle=0.0)
 
-        # WHEN it advances, THEN it reports burning - with unlimited fuel it
-        # always does, which is what the shared thruster loop listens for:
+        # WHEN it advances, THEN it reports burning - a fresh missile still
+        # has fuel, which is what the shared thruster loop listens for:
         self.assertFalse(missile.thrusting)
         missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
         self.assertTrue(missile.thrusting)
+
+    def test_update_withTargetMovingAcrossItsFlightPath_shouldSteerAtTheLeadPoint(
+            self):
+        # GIVEN a missile at (200, 300) facing +X and a target at (500, 300)
+        # drifting in +Y at 4 px/frame: the target's CURRENT position is
+        # dead ahead (zero bearing error), but its lead point is below it -
+        # distance 300 -> lead = 4 * 300 * (1/8) = 150 -> aim (500, 450)
+        missile = HomingMissile(x=200.0, y=300.0, vx=0.0, vy=0.0, angle=0.0)
+        target = FakeAsteroid(x=500.0, y=300.0)
+        target.vx = 0.0
+        target.vy = 4.0
+        missile.lock_onto(target)
+
+        # WHEN one frame passes, THEN the missile has turned one frame's
+        # worth toward the LEAD point's bearing (~26.57 degrees) instead of
+        # staying put on the target's current position, which would carry
+        # zero error and never move the nose at all:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertAlmostEqual(PLAYER_ROTATION_SPEED, missile.angle,
+                               places=6)
+
+    def test_aim_point_asTheMissileClosesIn_shouldShrinkTheLead(self):
+        # GIVEN a target drifting in +X at 4 px/frame, observed from two
+        # distances by two otherwise identical missiles (one closing in)
+        target = FakeAsteroid(x=500.0, y=300.0)
+        target.vx = 4.0
+        far_missile = HomingMissile(x=100.0, y=300.0, vx=0.0, vy=0.0,
+                                    angle=0.0)
+        near_missile = HomingMissile(x=300.0, y=300.0, vx=0.0, vy=0.0,
+                                     angle=0.0)
+
+        # WHEN each computes its aim point, THEN the closer missile leads
+        # LESS - the spec's dynamic update: the lead is recomputed every
+        # frame from that frame's own distance:
+        far_lead = (far_missile._aim_point(target, SCREEN_WIDTH,
+                                           SCREEN_HEIGHT)[0] - 500.0)
+        near_lead = (near_missile._aim_point(target, SCREEN_WIDTH,
+                                             SCREEN_HEIGHT)[0] - 500.0)
+        self.assertAlmostEqual(4.0 * 400.0 * MISSILE_LEAD_FACTOR, far_lead,
+                               places=6)
+        self.assertAlmostEqual(2.0 * near_lead, far_lead, places=6)
 
     def test_draw_shouldPaintATwentyBySixLightGrayCylinderThatRotates(self):
         # GIVEN a blank surface and a missile facing +X, then one facing +Y
@@ -434,6 +481,161 @@ class HomingMissileEntityTest(unittest.TestCase):
         self.assertAlmostEqual(MISSILE_LENGTH / 2, missile.rear_offset)
         self.assertEqual(6, MISSILE_WIDTH)
         self.assertIsNone(missile.target)
+
+
+class HomingMissileFuelTest(unittest.TestCase):
+    """The per-missile tank (spec: homing_missiles_enhancements.md - Fuel
+    limit): FUEL_MAX/2 at launch, the craft's consumption rate, the craft's
+    coasting law once it is empty, and the warhead that stays armed."""
+
+    def test_construction_shouldStartWithHalfTheCraftsFreshGameFuel(self):
+        # GIVEN a fresh missile
+        missile = HomingMissile(x=0.0, y=0.0, vx=0.0, vy=0.0, angle=0.0)
+
+        # THEN its tank holds exactly half the craft's fresh-game fuel -
+        # its own independent supply, not a view onto the craft's tank:
+        self.assertEqual(FUEL_MAX / 2, missile.fuel)
+        self.assertEqual(MISSILE_FUEL_MAX, missile.fuel)
+
+    def test_update_withFuelRemaining_shouldConsumeOneUnitPerThrustFrame(self):
+        # GIVEN a fresh missile with a full tank
+        missile = HomingMissile(x=100.0, y=100.0, vx=0.0, vy=0.0, angle=0.0)
+
+        # WHEN one frame passes, THEN one unit was burned at the craft's
+        # rate and the missile reports burning:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertEqual(MISSILE_FUEL_MAX - FUEL_CONSUMPTION_PER_FRAME,
+                         missile.fuel)
+        self.assertTrue(missile.thrusting)
+
+    def test_update_withExactlyOneUnitLeft_shouldBurnThatFrameThenGoSilent(self):
+        # GIVEN a missile with exactly one frame of fuel remaining
+        missile = HomingMissile(x=100.0, y=100.0, vx=0.0, vy=0.0, angle=0.0)
+        missile.fuel = FUEL_CONSUMPTION_PER_FRAME
+
+        # WHEN the frame that empties the tank passes, THEN it still BURNED
+        # (the craft's own bookkeeping: the emptying frame was a thrust
+        # frame); the NEXT frame it only coasts:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertEqual(0, missile.fuel)
+        self.assertTrue(missile.thrusting)
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertFalse(missile.thrusting)
+
+    def test_update_withEmptyTank_shouldCoastUnderTheCraftsFrictionLaw(self):
+        # GIVEN a spent missile coasting at 4 px/frame in +X
+        missile = HomingMissile(x=100.0, y=100.0, vx=4.0, vy=0.0, angle=0.0)
+        missile.fuel = 0
+
+        # WHEN one frame passes, THEN no thrust was applied - just the
+        # craft's friction multiplier on the velocity it already had:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertFalse(missile.thrusting)
+        self.assertAlmostEqual(4.0 * PLAYER_FRICTION, missile.vx, places=6)
+        self.assertEqual(0.0, missile.vy)
+
+    def test_update_withEmptyTank_shouldEventuallyStallCompletely(self):
+        # GIVEN a spent missile coasting at full speed on a diagonal
+        missile = HomingMissile(x=100.0, y=100.0,
+                                vx=PLAYER_MAX_SPEED, vy=6.0, angle=0.0)
+        missile.fuel = 0
+
+        # WHEN enough frames pass for the friction to do its work, THEN the
+        # missile has stopped cleanly at zero velocity (the craft's stall
+        # snap, not an endless creep):
+        for _ in range(600):
+            missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertEqual(0.0, missile.vx)
+        self.assertEqual(0.0, missile.vy)
+
+    def test_update_withEmptyTankAndZeroVelocity_shouldStayPutSilently(self):
+        # GIVEN a spent, stopped missile
+        missile = HomingMissile(x=100.0, y=100.0, vx=0.0, vy=0.0, angle=0.0)
+        missile.fuel = 0
+        before = (missile.x, missile.y)
+
+        # WHEN frames pass, THEN it neither moves nor reports burning - it
+        # is parked, waiting for something to fly into it:
+        for _ in range(3):
+            missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertEqual(before, (missile.x, missile.y))
+        self.assertFalse(missile.thrusting)
+
+
+class LeadTargetingTest(unittest.TestCase):
+    """The aim-point math (spec: homing_missiles_enhancements.md - Target
+    tracking): lead_distance = distance * target_speed * MISSILE_LEAD_FACTOR,
+    applied along the target's velocity, wrap-aware."""
+
+    def test_lead_point_withStationaryTarget_shouldReturnTheTargetPosition(self):
+        # GIVEN a target with no velocity, 300 px from its missile
+        point = lead_point(500.0, 300.0, 0.0, 0.0, 300.0,
+                           SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN the aim point collapses onto the target itself (the old
+        # behavior in the limit of zero lead):
+        self.assertEqual((500.0, 300.0), point)
+
+    def test_lead_point_withMovingTarget_shouldScaleDirectlyWithTargetSpeed(self):
+        # GIVEN two targets at the same distance, one drifting at 2 and one
+        # at 4 px/frame in +X
+        slow = lead_point(500.0, 300.0, 2.0, 0.0, 300.0,
+                          SCREEN_WIDTH, SCREEN_HEIGHT)
+        fast = lead_point(500.0, 300.0, 4.0, 0.0, 300.0,
+                          SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN the faster target's aim point is exactly TWICE as far ahead,
+        # at the spec's distance * speed * factor:
+        self.assertAlmostEqual(2.0 * 300.0 * MISSILE_LEAD_FACTOR,
+                               slow[0] - 500.0, places=6)
+        self.assertAlmostEqual(2 * (slow[0] - 500.0), fast[0] - 500.0,
+                               places=6)
+
+    def test_lead_point_withFarTarget_shouldLeadFurtherThanANearTarget(self):
+        # GIVEN the same target speed observed at two different distances
+        near = lead_point(500.0, 300.0, 4.0, 0.0, 100.0,
+                          SCREEN_WIDTH, SCREEN_HEIGHT)
+        far = lead_point(500.0, 300.0, 4.0, 0.0, 400.0,
+                         SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN the farther target gets the longer lead (direct proportion
+        # to the missile-target distance): 4x the distance -> 4x the lead:
+        self.assertAlmostEqual(far[0] - 500.0, 4.0 * (near[0] - 500.0),
+                               places=6)
+
+    def test_lead_point_withVerySlowOrVeryNearTarget_shouldApproachZero(self):
+        # GIVEN the spec's limit case from either side: zero distance, or
+        # zero target speed
+        at_muzzle = lead_point(500.0, 300.0, 8.0, 0.0, 0.0,
+                               SCREEN_WIDTH, SCREEN_HEIGHT)
+        parked = lead_point(500.0, 300.0, 0.0, 0.0, 400.0,
+                            SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN both aim points land on the target's own position:
+        self.assertEqual((500.0, 300.0), at_muzzle)
+        self.assertEqual((500.0, 300.0), parked)
+
+    def test_lead_point_withTargetHeadingOffTheRightEdge_shouldWrapTheAimPointAround(
+            self):
+        # GIVEN a missile 20 px behind a target on the right edge that is
+        # fleeing off-screen at 8 px/frame: lead = 8 * 20 * (1/8) = 20 px
+        point = lead_point(790.0, 300.0, 8.0, 0.0, 20.0,
+                           SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN the aim point appears on the LEFT side of the screen - the
+        # seam crossing the spec calls for, so the missile steers through
+        # the wrap rather than chasing the target around the long way:
+        self.assertEqual((10.0, 300.0), point)
+
+    def test_lead_point_withTargetHeadingOffTheBottomEdge_shouldWrapVertically(
+            self):
+        # GIVEN a target on the bottom edge drifting downward at 8 px/frame
+        point = lead_point(400.0, 590.0, 0.0, 8.0, 20.0,
+                           SCREEN_WIDTH, SCREEN_HEIGHT)
+
+        # THEN the aim point re-enters from the top edge (same rule, other
+        # axis):
+        self.assertEqual((400.0, 10.0), point)
 
 
 class TargetRankingTest(unittest.TestCase):
@@ -842,12 +1044,120 @@ class GameStateMissileTest(unittest.TestCase):
         self.assertIs(rock, missile.target)
         self.assertNotEqual(before, (missile.x, missile.y))
 
+    # ------------------------------------------------------------ fuel limit
+
+    def test_update_withOnlyAFuelExhaustedMissileInPlay_shouldStopTheThrusterLoop(
+            self):
+        # GIVEN a field, a craft that is NOT thrusting, and a missile whose
+        # tank is already empty (it coasts; it does not burn)
+        self.state._asteroids = [FakeAsteroid(600.0, 300.0)]
+        missile = self._missile_at(400.0, 100.0)
+        missile.fuel = 0
+
+        # WHEN a frame runs with no keys held, THEN nothing is burning, so
+        # the shared thruster loop is dropped (the loop follows the BURNING,
+        # not the presence - spec implementation note):
+        self.state.update()
+        self.assertNotIn(SFX_THRUSTERS, self.app.sound.active_loops)
+
+    def test_update_withFuelExhaustedMissileButThrustingCraft_shouldKeepTheThrusterLoop(
+            self):
+        # GIVEN the same spent missile and a craft that IS thrusting
+        self.state._asteroids = [FakeAsteroid(600.0, 300.0)]
+        missile = self._missile_at(400.0, 100.0)
+        missile.fuel = 0
+        self.state._held_keys.add(pygame.K_UP)
+
+        # WHEN a frame runs, THEN the craft's own burn keeps the shared loop
+        # alive (the spec's EITHER leg):
+        self.state.update()
+        self.assertIn(SFX_THRUSTERS, self.app.sound.active_loops)
+
+    def test_on_weapon_press_shouldNotTouchTheCraftsFuelTank(self):
+        # GIVEN a missile weapon ready to fire and a craft that has already
+        # spent most of its tank
+        self._give_weapon(MISSILE_WEAPON_NAME, power=1)
+        self.state._craft.fuel = 123
+
+        # WHEN a rocket launches, THEN the craft's tank is untouched - the
+        # missile's fuel is its own independent supply (spec: Fuel limit):
+        self.state._on_weapon_press()
+        self.assertEqual(123, self.state._craft.fuel)
+        self.assertEqual(1, len(self.state._missiles))
+        self.assertEqual(MISSILE_FUEL_MAX, self.state._missiles[0].fuel)
+
+    # ------------------------------------------------------------- armament
+
+    def test_resolve_missile_hits_withFuelExhaustedMissileOnAsteroid_shouldStillDetonate(
+            self):
+        # GIVEN a spent (fuel-depleted, parked) missile sitting on a big
+        # rock: the warhead is still armed even with an empty tank
+        rock = FakeAsteroid(x=400.0, y=300.0, radius=40.0)
+        self.state._asteroids = [rock]
+        missile = self._missile_at(400.0, 300.0)
+        missile.fuel = 0
+
+        # WHEN impacts resolve, THEN the usual rules apply unchanged: the
+        # rock is destroyed outright (no split), the missile goes with it,
+        # and the "Hit" scores:
+        self.assertTrue(self.state._resolve_missile_hits(
+            SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.assertEqual([], self.state._asteroids)
+        self.assertEqual([], self.state._missiles)
+        self.assertEqual(0, rock.split_calls)
+        self.assertEqual(1, self.state._score.hits)
+
+    def test_resolve_missile_hits_withFuelExhaustedMissileOnTheCraft_shouldStillBeFriendlyFire(
+            self):
+        # GIVEN a spent missile past its launch grace, sitting on the craft
+        # (below power 5 the craft is NOT on the "other than" list)
+        missile = self._missile_at(self.craft_x, self.craft_y,
+                                   grace_frames=0)
+        missile.fuel = 0
+
+        # WHEN impacts resolve, THEN it is still an immediate FRIENDLY
+        # FIRE! game over:
+        self.assertFalse(self.state._resolve_missile_hits(
+            SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.assertEqual(FRIENDLY_FIRE_MESSAGE, self.app.game_over_message)
+
+    def test_resolve_missile_hits_withFuelExhaustedMissileAtPower5_shouldPassThroughTheCraft(
+            self):
+        # GIVEN the same setup with the power-5 missile weapon (the spec
+        # exception: the craft IS on the "other than" list at level 5)
+        self._give_weapon(MISSILE_WEAPON_NAME, power=5)
+        missile = self._missile_at(self.craft_x, self.craft_y,
+                                   grace_frames=0)
+        missile.fuel = 0
+
+        # WHEN impacts resolve, THEN the spent rocket passes through the
+        # ship harmlessly and stays in play:
+        self.assertTrue(self.state._resolve_missile_hits(
+            SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.assertEqual("NOT CALLED", self.app.game_over_message)
+        self.assertEqual([missile], self.state._missiles)
+
+    def test_resolve_missile_hits_withFuelExhaustedMissileOnAFuelPod_shouldDetonateBothWithoutRefueling(
+            self):
+        # GIVEN a spent missile touching an out-of-grace fuel pod
+        self.state._fuel_pods = [FakePowerup(400.0, 300.0, in_grace=False)]
+        missile = self._missile_at(400.0, 300.0)
+        missile.fuel = 0
+
+        # WHEN impacts resolve, THEN the spec's "the missile does not
+        # refuel from the fuel pod" holds: the usual collision rules apply -
+        # pod destroyed, missile detonated with it, no second chance:
+        self.assertTrue(self.state._resolve_missile_hits(
+            SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.assertEqual([], self.state._fuel_pods)
+        self.assertEqual([], self.state._missiles)
+
     # ------------------------------------------------------------------ audio
 
     def test_update_withOnlyMissilesBurning_shouldKeepTheThrusterLoopRunning(
             self):
         # GIVEN a field, a craft that is NOT thrusting, and one burning
-        # missile
+        # missile (its tank still has fuel in it)
         self.state._asteroids = [FakeAsteroid(600.0, 300.0)]
         missile = self._missile_at(400.0, 100.0)
         missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)

@@ -8,9 +8,19 @@ the rationale and every tunable). What the ENTITY owns:
     Those three numbers are the CRAFT's constants on purpose (the spec hands
     the missile "the same characteristics as the player's ship"), so the
     missile never grows its own private physics;
-  - its lock: a plain reference to the asteroid or UFO it is hunting. The
-    missile steers at whatever that object's position IS this frame - it does
-    not lead, predict, or cheat;
+  - its aim: not the target's current position but a point AHEAD of it along
+    the target's travel (spec: homing_missiles_enhancements.md - Target
+    tracking). The lead distance scales in direct proportion to BOTH the
+    missile-target distance and the target's speed (approaching zero for a
+    slow and/or near target), is recomputed every frame, and is wrap-aware -
+    a target heading off the left edge can be aimed at on the right side of
+    the screen;
+  - its own fuel: MISSILE_FUEL_MAX at launch, one unit per thrusting frame
+    (the craft's rate), entirely independent of the craft's tank. Missiles
+    cannot refuel - a fuel pod they touch still just detonates both. When
+    the tank runs dry the missile stops thrusting and coasts to a stop under
+    the craft's friction law, warhead still armed;
+  - its lock: a plain reference to the asteroid or UFO it is hunting;
   - its launch grace clock (the window in which it cannot hit its own craft);
   - its silhouette: a 20x6 light gray cylinder, drawn rotated to its heading.
 
@@ -25,13 +35,14 @@ Two design notes worth keeping:
     rock's position moves every frame and the rock itself can leave play;
     holding the object means the game state can detect both ("is my target
     still in play?") without the missile ever polling the world;
-  - the missile ALWAYS thrusts while it is in play, lock or no lock. It has
-    unlimited fuel and unlimited range, so a rocket with nothing to shoot at
-    simply keeps flying straight - the alternative (coast, then the stall
-    rule) would park a spent missile in mid-field for the rest of the level,
-    where it stays just as lethal and stops making any sense. This is also
-    what forces the thruster SFX loop to be shared with the craft: see
-    ``GameState._sync_sound_loops``.
+  - the missile thrusts on every frame it has fuel for, lock or no lock - a
+    rocket with nothing to shoot at simply burns straight ahead until its
+    tank is gone, then coasts to a stop under the craft's friction law
+    (rotation costs no fuel, so a spent missile keeps steering while it
+    coasts, the same way the craft can still turn on an empty tank). Its
+    fuel - not its patience - is what limits the burn, and it is what keeps
+    the thruster SFX loop keyed on ACTUAL burning rather than mere presence:
+    see ``GameState._sync_sound_loops``.
 """
 
 import math
@@ -39,15 +50,20 @@ import math
 import pygame
 
 from game_constants import (
+    FUEL_CONSUMPTION_PER_FRAME,
     MISSILE_BODY_COLOR,
+    MISSILE_FUEL_MAX,
+    MISSILE_LEAD_FACTOR,
     MISSILE_LENGTH,
     MISSILE_OUTLINE_COLOR,
     MISSILE_RADIUS,
     MISSILE_SELF_GRACE,
     MISSILE_WIDTH,
     PLAYER_ACCELERATION,
+    PLAYER_FRICTION,
     PLAYER_MAX_SPEED,
     PLAYER_ROTATION_SPEED,
+    PLAYER_STALL_SPEED,
 )
 from position_utils import shortest_delta, torus_distance, wrap_around
 
@@ -84,8 +100,35 @@ def rank_targets_by_distance(x: float, y: float, candidates: list,
                                                  width, height))
 
 
+def lead_point(target_x: float, target_y: float, target_vx: float,
+               target_vy: float, distance: float,
+               width: int, height: int) -> tuple:
+    """The wrap-aware point a missile should steer at for this frame.
+
+    The target's position, offset along its velocity by the LEAD DISTANCE
+    (spec: homing_missiles_enhancements.md - Target tracking). The spec calls
+    for a simple scaling function direct-proportional to BOTH the
+    missile-target distance (``distance``, the caller's torus distance) and
+    the target's speed, so:
+
+        lead_distance = distance * target_speed * MISSILE_LEAD_FACTOR
+
+    which is exactly ``target_velocity * distance * MISSILE_LEAD_FACTOR``
+    as a vector (the velocity's magnitude IS the speed, and the velocity
+    carries the direction too - one source of truth for both). A stationary
+    target gets an aim point at its own center, a slow or very near target
+    approaches that same limit, and a fast, far target gets one far ahead of
+    its nose. The result is wrapped onto the screen before the bearing math
+    sees it: a target heading off the right edge can yield an aim point on
+    the LEFT, which is the whole point of wrap-aware targeting.
+    """
+    lead_x = target_x + target_vx * distance * MISSILE_LEAD_FACTOR
+    lead_y = target_y + target_vy * distance * MISSILE_LEAD_FACTOR
+    return wrap_around(lead_x, lead_y, 0.0, width, height)
+
+
 class HomingMissile:
-    """One in-flight missile: heading, thrust, lock, and launch grace."""
+    """One in-flight missile: heading, thrust, fuel, lock, and launch grace."""
 
     def __init__(self, x: float, y: float, vx: float, vy: float,
                  angle: float, grace_frames: int = MISSILE_SELF_GRACE):
@@ -104,6 +147,12 @@ class HomingMissile:
         # Frames left in which this missile may not hit its own craft. Every
         # OTHER impact is live from launch, grace included (spec).
         self.grace_frames = grace_frames
+        # This missile's OWN tank (spec: homing_missiles_enhancements.md -
+        # Fuel limit): half the craft's fresh-game fuel, and not one unit of
+        # the craft's own. Launching never subtracts from the craft, and a
+        # missile cannot refuel - a fuel pod it touches still just detonates
+        # both under the usual collision rules.
+        self.fuel = MISSILE_FUEL_MAX
         self._thrusting = False
 
     # ------------------------------------------------------------- simulation
@@ -115,9 +164,11 @@ class HomingMissile:
 
     @property
     def thrusting(self) -> bool:
-        """True once this missile has burned this frame. The owning state
-        feeds it to the shared thruster SFX loop and the exhaust puffs; it is
-        False only on the launch frame, before the first ``update()``."""
+        """True iff this missile burned this frame (equivalently: it had
+        fuel left when the frame began). The owning state feeds it to the
+        shared thruster SFX loop and the exhaust puffs; it is False before
+        the first ``update()`` and from the frame the tank runs dry onward -
+        a spent missile coasts silently (spec: Fuel limit)."""
         return self._thrusting
 
     @property
@@ -134,23 +185,35 @@ class HomingMissile:
         self.target = target
 
     def update(self, width: int, height: int) -> None:
-        """Advance one frame: steer toward the lock, burn, move, wrap."""
+        """Advance one frame: steer at the lock's lead point, burn (or coast
+        on an empty tank), move, wrap."""
         if self.target is not None:
-            self._steer_toward(self.target.x, self.target.y, width, height)
-        self._thrust()
+            aim_x, aim_y = self._aim_point(self.target, width, height)
+            self._steer_toward(aim_x, aim_y, width, height)
+        self._propel()
         self.x += self.vx
         self.y += self.vy
         self.x, self.y = wrap_around(self.x, self.y, self.radius,
                                      width, height)
         if self.grace_frames > 0:
             self.grace_frames -= 1
-        self._thrusting = True
+
+    def _aim_point(self, target, width: int, height: int) -> tuple:
+        """Where to steer at this frame: the target's lead point (see
+        ``lead_point``), scaled by THIS frame's missile-target distance so
+        the lead shrinks as the two close - the spec's dynamic update comes
+        free of per-frame steering."""
+        distance = torus_distance(self.x, self.y, target.x, target.y,
+                                  width, height)
+        return lead_point(target.x, target.y, target.vx, target.vy,
+                          distance, width, height)
 
     def _steer_toward(self, target_x: float, target_y: float,
                       width: int, height: int) -> None:
-        """Turn at most one frame's rotation toward the lock, the SHORT way
-        round, along the wrap-aware bearing (a target across the seam is
-        approached through the seam, not the long way around the screen)."""
+        """Turn at most one frame's rotation toward the aim point, the SHORT
+        way round, along the wrap-aware bearing (an aim point across the
+        seam is approached through the seam, not the long way around the
+        screen)."""
         dx = shortest_delta(target_x - self.x, width)
         dy = shortest_delta(target_y - self.y, height)
         if math.hypot(dx, dy) <= 1e-9:
@@ -162,12 +225,39 @@ class HomingMissile:
         turn = max(-PLAYER_ROTATION_SPEED, min(PLAYER_ROTATION_SPEED, error))
         self.angle = (self.angle + turn) % 360.0
 
+    def _propel(self) -> None:
+        """Burn fuel to accelerate along the heading - or, once the tank is
+        empty, coast to a stop under the craft's friction law (spec: Fuel
+        limit: "subject to the same gradual slowing and stopping rules as
+        the player craft").
+
+        Consumption happens AFTER the burn, exactly like the craft's own
+        bookkeeping (``PlayerCraft.update``): the frame that empties the tank
+        was still a thrust frame; the next one cannot be.
+        """
+        if self.fuel > 0:
+            self._thrust()
+            self.fuel -= FUEL_CONSUMPTION_PER_FRAME
+            self._thrusting = True
+            return
+        self._apply_friction()
+        self._thrusting = False
+
+    def _apply_friction(self) -> None:
+        """The craft's coasting law, verbatim (``PlayerCraft._apply_friction``):
+        decay the velocity every frame, then snap to a clean stop under the
+        stall threshold so a spent missile parks instead of creeping."""
+        self.vx *= PLAYER_FRICTION
+        self.vy *= PLAYER_FRICTION
+        if math.hypot(self.vx, self.vy) < PLAYER_STALL_SPEED:
+            self.vx = 0.0
+            self.vy = 0.0
+
     def _thrust(self) -> None:
         """Accelerate along the heading, capped at the craft's max speed -
-        the identical law to ``PlayerCraft._thrust``, and unconditionally:
-        a rocket with unlimited fuel never coasts (see this module's header).
-        No friction either: friction is what the craft applies when its
-        thruster is OFF, and this one never is."""
+        the identical law to ``PlayerCraft._thrust``. No friction on top:
+        friction is what the craft (and now this missile) applies when the
+        thruster is OFF, never while burning."""
         rad = math.radians(self.angle)
         self.vx += math.cos(rad) * PLAYER_ACCELERATION
         self.vy += math.sin(rad) * PLAYER_ACCELERATION

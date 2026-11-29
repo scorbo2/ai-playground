@@ -87,6 +87,18 @@ class UFO:
         return (math.cos(rad) * UFO_SPEED + self._push_vx,
                 math.sin(rad) * UFO_SPEED + self._push_vy)
 
+    @property
+    def vx(self) -> float:
+        """Current X velocity (drift plus any external push), exposed in the
+        asteroids' plain vx/vy style so the missile's lead targeting can
+        read any target's velocity through one uniform interface."""
+        return self.velocity()[0]
+
+    @property
+    def vy(self) -> float:
+        """Current Y velocity (see ``vx``)."""
+        return self.velocity()[1]
+
     def apply_push(self, dvx: float, dvy: float) -> None:
         """Add an external shove (a gravity well dragging it in, or the
         well's collapse kick flinging it out). The accumulated push is
