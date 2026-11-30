@@ -78,20 +78,30 @@ light gray rocket (two from power 3, and never two launches closer together
 than the power level's reload) from the craft's tip. Each one locks onto the
 NEAREST asteroid or UFO - ranked by wrap-aware distance from the CRAFT, so a
 salvo takes the nearest and the next-nearest - and steers into it at the
-CRAFT's rotation rate, acceleration, and top speed. Whatever a missile touches
-dies outright: asteroids skip the split rules entirely, UFOs pop, out-of-grace
-powerup icons and fuel pods are erased, mines detonate - and the missile goes
-with them. Missiles have unlimited fuel and unlimited range, are pulled by
-gravity wells (and die on their cores), and can be shot down by any player
+CRAFT's rotation rate, acceleration, and top speed. Instead of aiming at the
+target's current position, each missile LEADS it: it steers at a point ahead
+of the target along the target's velocity, with the lead distance scaling in
+direct proportion to both the missile-target distance and the target's speed
+(wrap-aware, recomputed every frame, no visual indication). Whatever a
+missile touches dies outright: asteroids skip the split rules entirely, UFOs
+pop, out-of-grace powerup icons and fuel pods are erased, mines detonate -
+and the missile goes with them. Each missile carries its OWN fuel -
+FUEL_MAX/2 at launch, one unit per thrusting frame, never drawn from or
+returned to the craft's tank - and a missile that runs dry stops thrusting
+and coasts to a stop under the craft's friction law, warhead still armed: any
+game object that touches the spent missile still detonates it under the usual
+rules (missiles and, below power 5, the craft excepted). Missiles are pulled
+by gravity wells (and die on their cores), and can be shot down by any player
 weapon (cannon shot, laser beam, shield ram, mine blast) or by an enemy
 bullet. A missile shot down that way scores nothing, and a salvo of two is
 one "Shot"; only the rocks a missile kills count as "Hits". After a 30-frame
 launch grace, a missile that catches its own ship is an immediate "FRIENDLY
 FIRE!" - unless the current weapon is a power-5 missile, whose owner they pass
 through harmlessly. A missile whose lock dies re-locks onto the next nearest
-hazard; one with nothing left to hunt flies straight on (it never coasts, so
-it can never park itself uselessly in mid-field). The thruster SFX loop is
-shared from here on: it runs while the craft thrusts OR any missile burns.
+hazard; one with nothing left to hunt flies straight on until its fuel is
+gone, then coasts. The thruster SFX loop is shared from here on: it runs
+while the craft thrusts OR any missile is still burning fuel - a spent
+missile coasts silently.
 Missiles leave play at each level with every other transient object, and they
 never engage each other.
 
@@ -105,14 +115,14 @@ Frame order in the playing phase (matters for edge cases):
      an empty fuel tank makes no exhaust), asteroids, player projectiles,
      UFOs (drift plus their cadence shots), UFO projectiles, powerup drift,
      fuel pod drift, mine drift, mine projectile drift, gravity well
-     lifetime tick, homing missile (lock or re-lock, steer, burn, exhaust),
-     then the cosmetic particle field advances and its faded members are
-     pruned.
+     lifetime tick, homing missile (lock or re-lock, steer at the lead
+     point, burn or coast, exhaust), then the cosmetic particle field
+     advances and its faded members are pruned.
 
      Missiles move LAST among the movers on purpose: a rocket aims at where
-     its prey IS this frame, not where it was when the frame began - and the
-     thruster loop sync waits for them too, since it has to know whether
-     anything with a lock burned this frame
+     its prey WILL BE this frame (the lead point ahead of it), not where it
+     was when the frame began - and the thruster loop sync waits for them
+     too, since it has to know whether anything still had fuel to burn
   2. gravity wells bend the field: a velocity nudge toward the core for every
      hazard (the craft, and any missile) inside each pull radius, plus the
      ambient infall particles that make an invisible field legible
@@ -603,9 +613,10 @@ class GameState(GameModeState):
             # to eat whatever reached its core first.
             well.update(width, height)
         # Homing missiles move LAST among the movers (stage 12): a rocket
-        # aims at where its prey IS this frame rather than where it was when
-        # the frame started, and the shared thruster loop below cannot be
-        # decided until every missile has reported whether it burned.
+        # aims at the lead point AHEAD of its prey (recomputed this frame)
+        # rather than where the prey was when the frame started, and the
+        # shared thruster loop below cannot be decided until every missile
+        # has reported whether it still had fuel to burn.
         self._sync_missile_locks(width, height)
         for missile in self._missiles:
             missile.update(width, height)
@@ -680,10 +691,11 @@ class GameState(GameModeState):
     def _sync_sound_loops(self, craft_thrusting: bool) -> None:
         """Reconcile the continuous SFX with the simulation (spec: Sound):
         the thruster loop sounds while the craft thrusts OR while any homing
-        missile is burning (one shared sample, so a salvo and a ship burning
-        together still make exactly one loop), the UFO hum only while at
-        least one UFO is active (it keeps going while several UFOs remain and
-        stops when the last one is destroyed).
+        missile is STILL BURNING FUEL (one shared sample, so a salvo and a
+        ship burning together still make exactly one loop; a spent missile
+        coasts silently - spec: homing_missiles_enhancements.md), the UFO hum
+        only while at least one UFO is active (it keeps going while several
+        UFOs remain and stops when the last one is destroyed).
 
         The app clears the loop set on every pause / game-over / mode
         transition, so this per-frame call is also what re-establishes it
@@ -694,7 +706,11 @@ class GameState(GameModeState):
         wanted: set = set()
         if self._ufos:
             wanted.add(SFX_UFO)
-        if craft_thrusting or self._missiles:
+        # "Any missile in play" is no longer "any missile burning": since the
+        # fuel limit, a missile may be in play yet done burning, so the loop
+        # keys on the per-missile thrust flag instead.
+        if craft_thrusting or any(missile.thrusting
+                                  for missile in self._missiles):
             wanted.add(SFX_THRUSTERS)
         self.app.sound.set_active_loops(frozenset(wanted))
 
@@ -1058,6 +1074,13 @@ class GameState(GameModeState):
         Mines and gravity-well cores also shoot missiles down; they are
         arbitrated in their own passes below, which is also where a missile
         that hits a mine hands over the resulting burst.
+
+        Fuel state changes NOTHING here: a spent, coasting missile is exactly
+        as armed as a burning one - its warhead is live until impact, and a
+        fuel pod it clips is destroyed rather than consumed (spec: Homing
+        Missile Enhancements - Fuel limit). So there is deliberately no
+        fuel check in this pass: gating an impact on a dry tank would be a
+        live missile's warhead quietly going on strike.
         """
         shield_up = (isinstance(self._weapon, RammingShield)
                      and self._weapon.firing)

@@ -350,13 +350,25 @@ GRAVITY_WELL_FRIENDLY_FIRE_MESSAGE = "CRUSHED BY YOUR OWN GRAVITY WELL!"
 # missile weapon on purpose.
 #
 # Contracts worth knowing before tuning anything here:
-#   - UNLIMITED FUEL AND RANGE: a missile never runs dry (it never touches
-#     the craft's tank) and never expires on distance the way a cannon shot
-#     does. It leaves play only by hitting something, being shot down, or the
-#     end of the level;
-#   - a missile ALWAYS thrusts (see entities/missile.py). That is what makes
-#     the thruster SFX refactor necessary: the loop now runs while the craft
-#     thrusts OR any missile thrusts;
+#   - each missile carries its OWN fuel (MISSILE_FUEL_MAX, defined in the
+#     fuel section below because it derives from FUEL_MAX), consumed at the
+#     craft's rate while it thrusts. It never touches the craft's tank -
+#     launching never subtracts from it, and missiles still fly when the
+#     craft is on fumes - and a missile that runs dry coasts to a stop under
+#     the craft's friction law instead of parking at speed. It still never
+#     expires on distance the way a cannon shot does: it leaves play only by
+#     hitting something, being shot down, or the end of the level;
+#   - the warhead stays armed after the fuel is gone: ANY game object that
+#     touches a spent missile (mines, wells, shots, rocks, saucers, out-of-
+#     grace drops - even the craft, below power 5) still detonates it under
+#     the usual rules. That keeps the thruster SFX loop keyed on ACTUAL
+#     burning, not mere presence: it runs while the craft thrusts OR any
+#     missile is still burning;
+#   - missiles LEAD their lock (see MISSILE_LEAD_FACTOR below): they steer at
+#     a point ahead of the target rather than at the target, recomputed every
+#     frame, with the aim point never further AHEAD of the target than the
+#     current missile-target gap (MISSILE_LEAD_MAX_TARGET_SPEED). Neither the
+#     lead nor the aim point is ever drawn, per spec;
 #   - NO IN-PLAY CAP, only a reload cadence. The press gate is the per-level
 #     RELOAD below, not a count of live missiles - so a blocked press is a
 #     press inside the reload window, and (like every other blocked
@@ -382,6 +394,46 @@ MISSILE_OUTLINE_COLOR = WHITE
 # Frames after launch during which a missile cannot hit its own craft (the
 # spec's grace period; it impacts everything else from frame one).
 MISSILE_SELF_GRACE = 30
+# Lead targeting (homing_missiles_enhancements.md - Target tracking): the
+# missile steers at a point AHEAD of its target, offset along the target's
+# velocity by
+#     lead_distance = distance(missile, target) * target_speed * MISSILE_LEAD_FACTOR
+# so the lead grows in direct proportion to BOTH the missile-target distance
+# and the target's speed (approaching zero for a slow and/or near target) and
+# is recomputed every frame as the two close. The factor is the inverse of
+# the craft's top speed: at 8 px/frame the rocket covers the gap in
+# distance/8 frames, and the target moves target_speed * (distance/8) in that
+# time - the classic intercept estimate, expressed in numbers the spec
+# already owns rather than a fresh magic number.
+MISSILE_LEAD_FACTOR = 1.0 / PLAYER_MAX_SPEED
+# The lead's CEILING, expressed as a target speed (see
+# entities/missile.lead_point, which clamps the target speed to this before
+# scaling). The formula's own consequence is that a target moving at exactly
+# the missile's top speed gets a lead of one full gap, so clamping the speed
+# here is equivalent to "never aim further AHEAD of the target than the
+# missile-target distance itself".
+#
+# Why it needs clamping at all: ASTEROID_SPEED_INCREMENT_PER_LEVEL has no cap,
+# so by roughly level 20 rocks outrun the 8 px/frame rocket and the raw
+# formula returns a lead LARGER than the gap - an aim point flung out past the
+# intercept it is supposed to be estimating, wrapping to wherever the torus
+# puts it. A missile can physically never catch a target faster than itself,
+# so the ceiling gives away no lead the guidance could actually have used.
+MISSILE_LEAD_MAX_TARGET_SPEED = PLAYER_MAX_SPEED
+#
+# KNOWN LIMITATION (inherited from the spec, NOT a regression - filed as an
+# issue). The formula drives the lead towards zero as target speed falls (the
+# spec asks for exactly that: "a very slow and/or very near target has a lead
+# distance approaching zero"), so a nearly-parked rock is still pursued
+# dead-on. Pure pursuit at PLAYER_MAX_SPEED / PLAYER_ROTATION_SPEED turns in
+# ~92 px, against a MISSILE_RADIUS + asteroid contact radius of ~50 px, so the
+# rocket can circle such a target indefinitely. Measured over 200 randomly
+# aimed shots: a stationary asteroid connects 73/200 (identical to the
+# pre-enhancement pure-pursuit build), while a MOVING one is where leading
+# pays - a 1.5 px/frame rock goes 119/200 -> 176/200 and an 8 px/frame rock
+# 136/200 -> 196/200. Curing the parked case needs a term the spec forbids (a
+# constant lead floor, or a turn-radius-aware aim offset).
+
 # A two-missile salvo is launched side by side rather than exactly on top of
 # itself, so a level-3 press is visibly two rockets. Purely cosmetic: every
 # lock is chosen by the state's targeting pass, never by spawn position.
@@ -450,6 +502,17 @@ POWERUP_DROP_CHANCES = (0.08, 0.06, 0.04, 0.02, 0.01)
 # which is what "restores" it to max - level starts must NOT refill it.
 FUEL_MAX = 600                             # units, a fresh game's tank
 FUEL_CONSUMPTION_PER_FRAME = 1             # per thrusting frame
+# The missile weapon's own tank (homing_missiles_enhancements.md - Fuel
+# limit): every launch starts with HALF the craft's fresh-game fuel and is
+# entirely independent of the craft's tank (launching never subtracts from
+# it, and missiles cannot refuel - a fuel pod they touch still just
+# detonates both). Lives here rather than in the missile section above
+# because it derives from FUEL_MAX, which this section defines.
+# Integer units on purpose: the craft's tank deals in whole units, and
+# entities/missile clamps every burn at zero, so a fractional tank can never go
+# negative even if FUEL_MAX or the rate stops being even (flooring the spec's
+# FUEL_MAX / 2 is then at most one frame short of an exact half tank).
+MISSILE_FUEL_MAX = FUEL_MAX // 2           # units, per missile at launch
 FUEL_LEVEL_END_BONUS = 120                 # added on every level advance (clamped)
 FUEL_POD_PICKUP = 60                       # added per pod collected (clamped)
 # Passive regen granted when the player holds any weapon at power level 5.

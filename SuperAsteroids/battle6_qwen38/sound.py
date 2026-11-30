@@ -13,8 +13,9 @@ Per the spec (SuperAsteroids2.md -> "Sound"):
 
 Loop discipline: the game state calls ``set_active_loops()`` with the set
 of loops that should be audible right now (the thruster loop while the Up
-key drives thrust OR while any homing missile is burning, and the UFO loop
-while at least one UFO is active). The
+key drives thrust OR while any homing missile is still burning fuel - a
+spent missile coasts silently - and the UFO loop while at least one UFO is
+active). The
 mine-pulse sound is NOT a loop - it is a one-shot that fires once every
 120 frames while at least one unactivated mine is "scanning" for a target
 (the game state plays it as a discrete event). The app clears the set on
