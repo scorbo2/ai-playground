@@ -86,9 +86,15 @@ velocity. The lead distance grows in direct proportion to both how far the
 missile is from the target and how fast the target is moving (wrap-aware, so a
 rock about to leave through the left edge can be aimed at on the right side of
 the screen), and it shrinks as the two close - which is what stops a missile
-from simply orbiting a slow target forever. Whatever it touches dies outright:
-asteroids do **not** split, saucers pop, mines detonate, and the missile dies
-with them.
+from orbiting a *moving* target forever. Two caveats worth knowing. That aim
+point is never further ahead of the target than the gap between the two of
+them, so a rock fast enough to outrun your rocket gets no lead it could not
+use; and a target that is genuinely **parked** is aimed at dead-on, which a
+rocket turning 5 degrees per frame at 8 px/frame cannot always pull off - a
+missile can still circle a stationary asteroid until its fuel gives out.
+Leading cures the orbit for movers, not for still-standing rocks. Whatever it
+touches dies outright: asteroids do **not** split, saucers pop, mines
+detonate, and the missile dies with them.
 
 | Level | Rockets per launch | Reload | Own-ship immunity |
 | --- | --- | --- | --- |

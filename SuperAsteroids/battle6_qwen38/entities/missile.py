@@ -14,7 +14,9 @@ the rationale and every tunable). What the ENTITY owns:
     missile-target distance and the target's speed (approaching zero for a
     slow and/or near target), is recomputed every frame, and is wrap-aware -
     a target heading off the left edge can be aimed at on the right side of
-    the screen;
+    the screen. One gap is as far ahead as it will ever aim (see
+    MISSILE_LEAD_MAX_TARGET_SPEED), so a late-level rock that outruns the
+    rocket cannot fling the aim point into the next zip code;
   - its own fuel: MISSILE_FUEL_MAX at launch, one unit per thrusting frame
     (the craft's rate), entirely independent of the craft's tank. Missiles
     cannot refuel - a fuel pod they touch still just detonates both. When
@@ -54,6 +56,7 @@ from game_constants import (
     MISSILE_BODY_COLOR,
     MISSILE_FUEL_MAX,
     MISSILE_LEAD_FACTOR,
+    MISSILE_LEAD_MAX_TARGET_SPEED,
     MISSILE_LENGTH,
     MISSILE_OUTLINE_COLOR,
     MISSILE_RADIUS,
@@ -100,31 +103,46 @@ def rank_targets_by_distance(x: float, y: float, candidates: list,
                                                  width, height))
 
 
-def lead_point(target_x: float, target_y: float, target_vx: float,
-               target_vy: float, distance: float,
-               width: int, height: int) -> tuple:
+def lead_point(target, distance: float, width: int, height: int) -> tuple:
     """The wrap-aware point a missile should steer at for this frame.
 
-    The target's position, offset along its velocity by the LEAD DISTANCE
-    (spec: homing_missiles_enhancements.md - Target tracking). The spec calls
-    for a simple scaling function direct-proportional to BOTH the
-    missile-target distance (``distance``, the caller's torus distance) and
-    the target's speed, so:
+    ``target`` is the lock itself - anything carrying x/y/vx/vy (asteroids do;
+    UFO exposes the pair as read-only properties for exactly this call).
+    ``distance`` is the caller's wrap-aware missile-target gap, which is what
+    makes the lead shrink as the rocket closes.
+
+    Geometrically: the target's position offset along its velocity by the LEAD
+    DISTANCE (spec: homing_missiles_enhancements.md - Target tracking). The
+    spec calls for a simple scaling function direct-proportional to BOTH that
+    distance and the target's speed, so
 
         lead_distance = distance * target_speed * MISSILE_LEAD_FACTOR
 
-    which is exactly ``target_velocity * distance * MISSILE_LEAD_FACTOR``
-    as a vector (the velocity's magnitude IS the speed, and the velocity
-    carries the direction too - one source of truth for both). A stationary
-    target gets an aim point at its own center, a slow or very near target
-    approaches that same limit, and a fast, far target gets one far ahead of
-    its nose. The result is wrapped onto the screen before the bearing math
-    sees it: a target heading off the right edge can yield an aim point on
-    the LEFT, which is the whole point of wrap-aware targeting.
+    and the velocity vector supplies the direction for free. Target speeds
+    above MISSILE_LEAD_MAX_TARGET_SPEED are clamped to it, which keeps the
+    lead at or below one gap - the raw formula hands a level-20 rock an aim
+    point further ahead than the intercept it is meant to estimate (see the
+    constant for the reasoning).
+
+    A stationary target gets an aim point at its own center, a slow or very
+    near target approaches that same limit, and a fast, far target gets one up
+    to a full gap ahead of its nose. The result is wrapped onto the screen
+    before the bearing math sees it: a target heading off the right edge can
+    yield an aim point on the LEFT, which is the whole point of wrap-aware
+    targeting.
     """
-    lead_x = target_x + target_vx * distance * MISSILE_LEAD_FACTOR
-    lead_y = target_y + target_vy * distance * MISSILE_LEAD_FACTOR
-    return wrap_around(lead_x, lead_y, 0.0, width, height)
+    speed = math.hypot(target.vx, target.vy)
+    if speed <= 0.0:
+        return wrap_around(target.x, target.y, 0.0, width, height)
+    lead = (distance * min(speed, MISSILE_LEAD_MAX_TARGET_SPEED)
+            * MISSILE_LEAD_FACTOR)
+    # Unit velocity scaled to the lead. Below the ceiling this reduces
+    # algebraically to the plain ``velocity * distance * MISSILE_LEAD_FACTOR``
+    # of the spec formula; and because min(speed, ceiling) <= speed, this
+    # division can never blow up however slowly the target creeps along.
+    offset = lead / speed
+    return wrap_around(target.x + target.vx * offset,
+                       target.y + target.vy * offset, 0.0, width, height)
 
 
 class HomingMissile:
@@ -205,8 +223,7 @@ class HomingMissile:
         free of per-frame steering."""
         distance = torus_distance(self.x, self.y, target.x, target.y,
                                   width, height)
-        return lead_point(target.x, target.y, target.vx, target.vy,
-                          distance, width, height)
+        return lead_point(target, distance, width, height)
 
     def _steer_toward(self, target_x: float, target_y: float,
                       width: int, height: int) -> None:
@@ -234,10 +251,15 @@ class HomingMissile:
         Consumption happens AFTER the burn, exactly like the craft's own
         bookkeeping (``PlayerCraft.update``): the frame that empties the tank
         was still a thrust frame; the next one cannot be.
+
+        The clamp is the defensive part: today's constants (a 600 unit tank,
+        1 unit/frame) drain it to exactly zero, but the day either goes
+        fractional an unclamped burn leaves a NEGATIVE tank behind, and
+        "fuel > 0" is precisely the predicate the thruster gate reads.
         """
         if self.fuel > 0:
             self._thrust()
-            self.fuel -= FUEL_CONSUMPTION_PER_FRAME
+            self.fuel = max(0, self.fuel - FUEL_CONSUMPTION_PER_FRAME)
             self._thrusting = True
             return
         self._apply_friction()

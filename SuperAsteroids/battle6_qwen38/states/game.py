@@ -1074,6 +1074,13 @@ class GameState(GameModeState):
         Mines and gravity-well cores also shoot missiles down; they are
         arbitrated in their own passes below, which is also where a missile
         that hits a mine hands over the resulting burst.
+
+        Fuel state changes NOTHING here: a spent, coasting missile is exactly
+        as armed as a burning one - its warhead is live until impact, and a
+        fuel pod it clips is destroyed rather than consumed (spec: Homing
+        Missile Enhancements - Fuel limit). So there is deliberately no
+        fuel check in this pass: gating an impact on a dry tank would be a
+        live missile's warhead quietly going on strike.
         """
         shield_up = (isinstance(self._weapon, RammingShield)
                      and self._weapon.firing)

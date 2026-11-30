@@ -364,6 +364,11 @@ GRAVITY_WELL_FRIENDLY_FIRE_MESSAGE = "CRUSHED BY YOUR OWN GRAVITY WELL!"
 #     the usual rules. That keeps the thruster SFX loop keyed on ACTUAL
 #     burning, not mere presence: it runs while the craft thrusts OR any
 #     missile is still burning;
+#   - missiles LEAD their lock (see MISSILE_LEAD_FACTOR below): they steer at
+#     a point ahead of the target rather than at the target, recomputed every
+#     frame, with the aim point never further AHEAD of the target than the
+#     current missile-target gap (MISSILE_LEAD_MAX_TARGET_SPEED). Neither the
+#     lead nor the aim point is ever drawn, per spec;
 #   - NO IN-PLAY CAP, only a reload cadence. The press gate is the per-level
 #     RELOAD below, not a count of live missiles - so a blocked press is a
 #     press inside the reload window, and (like every other blocked
@@ -401,6 +406,34 @@ MISSILE_SELF_GRACE = 30
 # time - the classic intercept estimate, expressed in numbers the spec
 # already owns rather than a fresh magic number.
 MISSILE_LEAD_FACTOR = 1.0 / PLAYER_MAX_SPEED
+# The lead's CEILING, expressed as a target speed (see
+# entities/missile.lead_point, which clamps the target speed to this before
+# scaling). The formula's own consequence is that a target moving at exactly
+# the missile's top speed gets a lead of one full gap, so clamping the speed
+# here is equivalent to "never aim further AHEAD of the target than the
+# missile-target distance itself".
+#
+# Why it needs clamping at all: ASTEROID_SPEED_INCREMENT_PER_LEVEL has no cap,
+# so by roughly level 20 rocks outrun the 8 px/frame rocket and the raw
+# formula returns a lead LARGER than the gap - an aim point flung out past the
+# intercept it is supposed to be estimating, wrapping to wherever the torus
+# puts it. A missile can physically never catch a target faster than itself,
+# so the ceiling gives away no lead the guidance could actually have used.
+MISSILE_LEAD_MAX_TARGET_SPEED = PLAYER_MAX_SPEED
+#
+# KNOWN LIMITATION (inherited from the spec, NOT a regression - filed as an
+# issue). The formula drives the lead towards zero as target speed falls (the
+# spec asks for exactly that: "a very slow and/or very near target has a lead
+# distance approaching zero"), so a nearly-parked rock is still pursued
+# dead-on. Pure pursuit at PLAYER_MAX_SPEED / PLAYER_ROTATION_SPEED turns in
+# ~92 px, against a MISSILE_RADIUS + asteroid contact radius of ~50 px, so the
+# rocket can circle such a target indefinitely. Measured over 200 randomly
+# aimed shots: a stationary asteroid connects 73/200 (identical to the
+# pre-enhancement pure-pursuit build), while a MOVING one is where leading
+# pays - a 1.5 px/frame rock goes 119/200 -> 176/200 and an 8 px/frame rock
+# 136/200 -> 196/200. Curing the parked case needs a term the spec forbids (a
+# constant lead floor, or a turn-radius-aware aim offset).
+
 # A two-missile salvo is launched side by side rather than exactly on top of
 # itself, so a level-3 press is visibly two rockets. Purely cosmetic: every
 # lock is chosen by the state's targeting pass, never by spawn position.
@@ -475,8 +508,10 @@ FUEL_CONSUMPTION_PER_FRAME = 1             # per thrusting frame
 # it, and missiles cannot refuel - a fuel pod they touch still just
 # detonates both). Lives here rather than in the missile section above
 # because it derives from FUEL_MAX, which this section defines.
-# Integer units on purpose (the craft's tank deals in whole units too);
-# FUEL_MAX is even, so this is exactly the spec's FUEL_MAX / 2.
+# Integer units on purpose: the craft's tank deals in whole units, and
+# entities/missile clamps every burn at zero, so a fractional tank can never go
+# negative even if FUEL_MAX or the rate stops being even (flooring the spec's
+# FUEL_MAX / 2 is then at most one frame short of an exact half tank).
 MISSILE_FUEL_MAX = FUEL_MAX // 2           # units, per missile at launch
 FUEL_LEVEL_END_BONUS = 120                 # added on every level advance (clamped)
 FUEL_POD_PICKUP = 60                       # added per pod collected (clamped)

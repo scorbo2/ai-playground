@@ -41,6 +41,7 @@ from game_constants import (  # noqa: E402
     MISSILE_FUEL_MAX,
     MISSILE_LABEL_COLOR,
     MISSILE_LEAD_FACTOR,
+    MISSILE_LEAD_MAX_TARGET_SPEED,
     MISSILE_LENGTH,
     MISSILE_RADIUS,
     MISSILE_SALVO_LATERAL_OFFSET,
@@ -110,14 +111,19 @@ class FakeApp:
 
 
 class FakeAsteroid:
-    """x/y/radius - plus a split() that reports how often it was called."""
+    """x/y/radius - plus a split() that reports how often it was called.
 
-    def __init__(self, x, y, radius=40.0):
+    vx/vy are settable because the missile's lead targeting reads the velocity
+    of whatever it is locked onto; drifting rocks are the normal case, so the
+    fake carries them as plain attributes just like the real asteroid does.
+    """
+
+    def __init__(self, x, y, radius=40.0, vx=0.0, vy=0.0):
         self.x = float(x)
         self.y = float(y)
         self.radius = float(radius)
-        self.vx = 0.0
-        self.vy = 0.0
+        self.vx = float(vx)
+        self.vy = float(vy)
         self.split_calls = 0
 
     def split(self):
@@ -130,10 +136,16 @@ class FakeAsteroid:
 
 
 class FakeUfo:
-    def __init__(self, x, y, radius=60.0):
+    """x/y/radius plus the vx/vy pair the real UFO exposes as read-only
+    properties - a saucer is a lockable target, and a missile driven against
+    one has to be able to read its velocity exactly as it reads a rock's."""
+
+    def __init__(self, x, y, radius=60.0, vx=0.0, vy=0.0):
         self.x = float(x)
         self.y = float(y)
         self.radius = float(radius)
+        self.vx = float(vx)
+        self.vy = float(vy)
 
 
 class FakePowerup:
@@ -413,9 +425,7 @@ class HomingMissileEntityTest(unittest.TestCase):
         # dead ahead (zero bearing error), but its lead point is below it -
         # distance 300 -> lead = 4 * 300 * (1/8) = 150 -> aim (500, 450)
         missile = HomingMissile(x=200.0, y=300.0, vx=0.0, vy=0.0, angle=0.0)
-        target = FakeAsteroid(x=500.0, y=300.0)
-        target.vx = 0.0
-        target.vy = 4.0
+        target = FakeAsteroid(x=500.0, y=300.0, vy=4.0)
         missile.lock_onto(target)
 
         # WHEN one frame passes, THEN the missile has turned one frame's
@@ -429,8 +439,7 @@ class HomingMissileEntityTest(unittest.TestCase):
     def test_aim_point_asTheMissileClosesIn_shouldShrinkTheLead(self):
         # GIVEN a target drifting in +X at 4 px/frame, observed from two
         # distances by two otherwise identical missiles (one closing in)
-        target = FakeAsteroid(x=500.0, y=300.0)
-        target.vx = 4.0
+        target = FakeAsteroid(x=500.0, y=300.0, vx=4.0)
         far_missile = HomingMissile(x=100.0, y=300.0, vx=0.0, vy=0.0,
                                     angle=0.0)
         near_missile = HomingMissile(x=300.0, y=300.0, vx=0.0, vy=0.0,
@@ -522,6 +531,59 @@ class HomingMissileFuelTest(unittest.TestCase):
         missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
         self.assertFalse(missile.thrusting)
 
+    def test_update_withLessThanOneFramesWorthOfFuel_shouldBurnItAndClampTheTankAtZero(
+            self):
+        # GIVEN a tank holding a fractional sliver of fuel - impossible with
+        # today's whole-unit constants, one FUEL_MAX tuning change away from
+        # very possible
+        missile = HomingMissile(x=100.0, y=100.0, vx=0.0, vy=0.0, angle=0.0)
+        missile.fuel = FUEL_CONSUMPTION_PER_FRAME / 2
+
+        # WHEN it burns, THEN the frame still counts as thrusting, and the
+        # tank lands on EXACTLY zero: a negative tank would leave the
+        # "fuel > 0" gate reporting a rocket that burnt out as still lit:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertTrue(missile.thrusting)
+        self.assertEqual(0, missile.fuel)
+
+        # AND the following frame coasts, as any empty tank does:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertFalse(missile.thrusting)
+
+    def test_update_thrustingEveryFrame_shouldBurnOutAfterExactlyHalfACraftTankOfFrames(
+            self):
+        # GIVEN a fresh missile allowed to thrust on every single frame
+        missile = HomingMissile(x=100.0, y=100.0, vx=0.0, vy=0.0, angle=0.0)
+        burn_frames = MISSILE_FUEL_MAX // FUEL_CONSUMPTION_PER_FRAME
+
+        # WHEN exactly that many frames pass, THEN the tank is drained and
+        # the LAST of them still burned (the fuel limit, counted end to end:
+        # half a craft tank, the craft's burn rate, no refill):
+        for _ in range(burn_frames):
+            missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertEqual(0, missile.fuel)
+        self.assertTrue(missile.thrusting)
+
+        # ...and one frame more, the rocket is coasting:
+        missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.assertFalse(missile.thrusting)
+
+    def test_update_withEmptyTank_shouldOnlyEverLoseSpeed(self):
+        # GIVEN a spent missile still moving at 4 px/frame
+        missile = HomingMissile(x=100.0, y=300.0, vx=4.0, vy=0.0, angle=0.0)
+        missile.fuel = 0
+
+        # WHEN coast frames pass, THEN the speed never rises by even a float
+        # hair - no thrust, no max-speed re-cap, nothing to re-energise it.
+        # (Its nose still turns toward its lock, but rotation costs no fuel
+        # and, here, moves nothing.)
+        previous_speed = 4.0
+        for _ in range(50):
+            missile.update(SCREEN_WIDTH, SCREEN_HEIGHT)
+            speed = math.hypot(missile.vx, missile.vy)
+            self.assertLessEqual(speed, previous_speed + 1e-12)
+            previous_speed = speed
+
     def test_update_withEmptyTank_shouldCoastUnderTheCraftsFrictionLaw(self):
         # GIVEN a spent missile coasting at 4 px/frame in +X
         missile = HomingMissile(x=100.0, y=100.0, vx=4.0, vy=0.0, angle=0.0)
@@ -565,24 +627,28 @@ class HomingMissileFuelTest(unittest.TestCase):
 class LeadTargetingTest(unittest.TestCase):
     """The aim-point math (spec: homing_missiles_enhancements.md - Target
     tracking): lead_distance = distance * target_speed * MISSILE_LEAD_FACTOR,
-    applied along the target's velocity, wrap-aware."""
+    applied along the target's velocity, wrap-aware, and ceilinged at one
+    gap's worth of lead (MISSILE_LEAD_MAX_TARGET_SPEED)."""
 
     def test_lead_point_withStationaryTarget_shouldReturnTheTargetPosition(self):
         # GIVEN a target with no velocity, 300 px from its missile
-        point = lead_point(500.0, 300.0, 0.0, 0.0, 300.0,
-                           SCREEN_WIDTH, SCREEN_HEIGHT)
+        target = FakeAsteroid(x=500.0, y=300.0)
 
-        # THEN the aim point collapses onto the target itself (the old
-        # behavior in the limit of zero lead):
+        # WHEN the aim point is computed, THEN it collapses onto the target
+        # itself (the old behavior in the limit of zero lead):
+        point = lead_point(target, distance=300.0,
+                           width=SCREEN_WIDTH, height=SCREEN_HEIGHT)
         self.assertEqual((500.0, 300.0), point)
 
     def test_lead_point_withMovingTarget_shouldScaleDirectlyWithTargetSpeed(self):
-        # GIVEN two targets at the same distance, one drifting at 2 and one
-        # at 4 px/frame in +X
-        slow = lead_point(500.0, 300.0, 2.0, 0.0, 300.0,
-                          SCREEN_WIDTH, SCREEN_HEIGHT)
-        fast = lead_point(500.0, 300.0, 4.0, 0.0, 300.0,
-                          SCREEN_WIDTH, SCREEN_HEIGHT)
+        # GIVEN two targets 300 px out, one drifting at 2 and one at 4
+        # px/frame in +X
+        slow = lead_point(FakeAsteroid(x=500.0, y=300.0, vx=2.0),
+                          distance=300.0, width=SCREEN_WIDTH,
+                          height=SCREEN_HEIGHT)
+        fast = lead_point(FakeAsteroid(x=500.0, y=300.0, vx=4.0),
+                          distance=300.0, width=SCREEN_WIDTH,
+                          height=SCREEN_HEIGHT)
 
         # THEN the faster target's aim point is exactly TWICE as far ahead,
         # at the spec's distance * speed * factor:
@@ -593,10 +659,12 @@ class LeadTargetingTest(unittest.TestCase):
 
     def test_lead_point_withFarTarget_shouldLeadFurtherThanANearTarget(self):
         # GIVEN the same target speed observed at two different distances
-        near = lead_point(500.0, 300.0, 4.0, 0.0, 100.0,
-                          SCREEN_WIDTH, SCREEN_HEIGHT)
-        far = lead_point(500.0, 300.0, 4.0, 0.0, 400.0,
-                         SCREEN_WIDTH, SCREEN_HEIGHT)
+        near = lead_point(FakeAsteroid(x=500.0, y=300.0, vx=4.0),
+                          distance=100.0, width=SCREEN_WIDTH,
+                          height=SCREEN_HEIGHT)
+        far = lead_point(FakeAsteroid(x=500.0, y=300.0, vx=4.0),
+                         distance=400.0, width=SCREEN_WIDTH,
+                         height=SCREEN_HEIGHT)
 
         # THEN the farther target gets the longer lead (direct proportion
         # to the missile-target distance): 4x the distance -> 4x the lead:
@@ -606,10 +674,11 @@ class LeadTargetingTest(unittest.TestCase):
     def test_lead_point_withVerySlowOrVeryNearTarget_shouldApproachZero(self):
         # GIVEN the spec's limit case from either side: zero distance, or
         # zero target speed
-        at_muzzle = lead_point(500.0, 300.0, 8.0, 0.0, 0.0,
-                               SCREEN_WIDTH, SCREEN_HEIGHT)
-        parked = lead_point(500.0, 300.0, 0.0, 0.0, 400.0,
-                            SCREEN_WIDTH, SCREEN_HEIGHT)
+        at_muzzle = lead_point(FakeAsteroid(x=500.0, y=300.0, vx=8.0),
+                               distance=0.0, width=SCREEN_WIDTH,
+                               height=SCREEN_HEIGHT)
+        parked = lead_point(FakeAsteroid(x=500.0, y=300.0), distance=400.0,
+                            width=SCREEN_WIDTH, height=SCREEN_HEIGHT)
 
         # THEN both aim points land on the target's own position:
         self.assertEqual((500.0, 300.0), at_muzzle)
@@ -619,8 +688,9 @@ class LeadTargetingTest(unittest.TestCase):
             self):
         # GIVEN a missile 20 px behind a target on the right edge that is
         # fleeing off-screen at 8 px/frame: lead = 8 * 20 * (1/8) = 20 px
-        point = lead_point(790.0, 300.0, 8.0, 0.0, 20.0,
-                           SCREEN_WIDTH, SCREEN_HEIGHT)
+        point = lead_point(FakeAsteroid(x=790.0, y=300.0, vx=8.0),
+                           distance=20.0, width=SCREEN_WIDTH,
+                           height=SCREEN_HEIGHT)
 
         # THEN the aim point appears on the LEFT side of the screen - the
         # seam crossing the spec calls for, so the missile steers through
@@ -630,12 +700,45 @@ class LeadTargetingTest(unittest.TestCase):
     def test_lead_point_withTargetHeadingOffTheBottomEdge_shouldWrapVertically(
             self):
         # GIVEN a target on the bottom edge drifting downward at 8 px/frame
-        point = lead_point(400.0, 590.0, 0.0, 8.0, 20.0,
-                           SCREEN_WIDTH, SCREEN_HEIGHT)
+        point = lead_point(FakeAsteroid(x=400.0, y=590.0, vy=8.0),
+                           distance=20.0, width=SCREEN_WIDTH,
+                           height=SCREEN_HEIGHT)
 
         # THEN the aim point re-enters from the top edge (same rule, other
         # axis):
         self.assertEqual((400.0, 10.0), point)
+
+    def test_lead_point_withTargetFasterThanTheMissile_shouldCeilingTheLeadAtOneGap(
+            self):
+        # GIVEN a level-20-class rock running at TWICE the missile's own top
+        # speed, 100 px away: the raw spec formula would lead by 200 px -
+        # further ahead than the gap the rocket is trying to close
+        overdriven = MISSILE_LEAD_MAX_TARGET_SPEED * 2.0
+        target = FakeAsteroid(x=500.0, y=300.0, vx=overdriven)
+
+        # WHEN the aim point is computed, THEN it sits exactly ONE GAP (100
+        # px) ahead of the rock, ceilinged rather than flung downrange:
+        point = lead_point(target, distance=100.0,
+                           width=SCREEN_WIDTH, height=SCREEN_HEIGHT)
+        self.assertAlmostEqual(100.0, point[0] - 500.0, places=6)
+        self.assertAlmostEqual(300.0, point[1], places=6)
+
+    def test_lead_point_withFastDiagonalTarget_shouldKeepTheLeadDirectionUnderTheCeiling(
+            self):
+        # GIVEN a rock bearing away diagonally (12, -12 - some 17 px/frame)
+        # from a missile 50 px off its tail
+        target = FakeAsteroid(x=400.0, y=300.0, vx=12.0, vy=-12.0)
+
+        # WHEN the lead is ceilinged, THEN the offset STILL points along the
+        # target's velocity (the cap scales the length, never the direction)
+        # and measures exactly the one gap it is allowed to lead by:
+        point = lead_point(target, distance=50.0,
+                           width=SCREEN_WIDTH, height=SCREEN_HEIGHT)
+        offset_x = point[0] - 400.0
+        offset_y = point[1] - 300.0
+        self.assertGreater(offset_x, 0.0)
+        self.assertAlmostEqual(50.0, math.hypot(offset_x, offset_y), places=6)
+        self.assertAlmostEqual(-offset_x, offset_y, places=6)
 
 
 class TargetRankingTest(unittest.TestCase):
