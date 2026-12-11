@@ -1,4 +1,7 @@
-# SuperAsteroids 2!
+# SuperAsteroids has moved!
+
+This project has grown so large, it was moved out of this ai-playground
+and into its own repository: https://github.com/scorbo2/SuperAsteroids/
 
 A clone of the classic "Asteroids" arcade game, but with some cool improvements and new features.
 
